@@ -1,0 +1,149 @@
+import Foundation
+import Darwin
+
+struct Settings: Codable, Equatable {
+    var storage = ""
+    var source = "bridge100"
+    var lan = ""
+    var network = ""
+    var forwarding = true
+    var wake = false
+    var address = ""
+    var configured: Bool { !storage.isEmpty && !lan.isEmpty && !network.isEmpty && lan != source }
+    static let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("BridgeBar")
+    static let file = base.appendingPathComponent("settings.json")
+    static let profile = base.appendingPathComponent("television.json")
+    static let status = base.appendingPathComponent("status.json")
+    static func load() -> Settings {
+        (try? JSONDecoder().decode(Self.self, from: Data(contentsOf: file))) ?? Settings()
+    }
+    static func save<T: Encodable>(_ value: T, at path: URL) throws {
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try JSONEncoder().encode(value).write(to: path, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path.path)
+    }
+}
+
+struct Link: Hashable {
+    let name: String
+    let network: String
+    static func all() -> [Link] {
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0 else { return [] }
+        defer { freeifaddrs(head) }
+        var ptr = head, links = Set<Link>()
+        while let p = ptr {
+            let item = p.pointee
+            ptr = item.ifa_next
+            guard let addr = item.ifa_addr, let mask = item.ifa_netmask,
+                  addr.pointee.sa_family == AF_INET, item.ifa_flags & UInt32(IFF_UP) != 0,
+                  item.ifa_flags & UInt32(IFF_LOOPBACK) == 0 else { continue }
+            let ip = UnsafeRawPointer(addr).load(as: sockaddr_in.self).sin_addr.s_addr.bigEndian
+            let bits = UnsafeRawPointer(mask).load(as: sockaddr_in.self).sin_addr.s_addr.bigEndian
+            guard bits != 0 else { continue }
+            let net = ip & bits
+            let text = [24,16,8,0].map { String((net >> $0) & 255) }.joined(separator: ".")
+            links.insert(Link(name: String(cString:item.ifa_name), network: text + "/" + String(bits.nonzeroBitCount)))
+        }
+        return links.sorted { $0.name < $1.name }
+    }
+}
+
+// Decode only the Homebridge identifiers, ports and the TV plugin's fixed id.
+struct Inventory {
+    struct Accessory: Decodable {
+        let username: String
+        let port: UInt16?
+        let category: Int?
+    }
+    struct Platform: Decodable {
+        let platform: String?
+        let id: String?
+        let enableMacWake: Bool?
+        let enableRemote: Bool?
+        enum CodingKeys: String, CodingKey { case platform, id, enableMacWake, enableRemote }
+        init(from decoder: Decoder) throws {
+            let d = try decoder.container(keyedBy: CodingKeys.self)
+            platform = try? d.decode(String.self, forKey: .platform)
+            id = try? d.decode(String.self, forKey: .id)
+            enableMacWake = try? d.decode(Bool.self, forKey: .enableMacWake)
+            enableRemote = try? d.decode(Bool.self, forKey: .enableRemote)
+        }
+    }
+    struct Config: Decodable { let bridge: Accessory; let platforms: [Platform]? }
+    let devices: [Accessory]
+    let wakeID: String?
+    init(_ path: String) throws {
+        let directory = URL(fileURLWithPath: path)
+        let decoder = JSONDecoder()
+        let config = try decoder.decode(Config.self, from: Data(contentsOf: directory.appendingPathComponent("config.json")))
+        let externals = try? decoder.decode([Accessory].self, from: Data(contentsOf: directory.appendingPathComponent("accessories/externalAccessories")))
+        devices = [config.bridge] + (externals ?? [])
+        let tv = config.platforms?.first { $0.platform == "MiTvEsLocal" }
+        if tv?.enableRemote == true, tv?.enableMacWake == true, let id = tv?.id,
+           id.range(of: "^[a-zA-Z0-9_-]{1,40}$", options: .regularExpression) != nil {
+            wakeID = id
+        } else { wakeID = nil }
+    }
+    func allows(_ id: String, _ port: UInt16, _ category: Int) -> Bool {
+        port >= 1024 && devices.contains {
+            $0.username.uppercased() == id.uppercased() && ($0.port == nil || $0.port == port) &&
+            ($0.category ?? 2) == category
+        }
+    }
+}
+
+struct Record: Equatable {
+    let id: String
+    let name: String
+    let port: UInt16
+    let revision: Int
+    let txt: Data
+    var stableName: String { name.replacingOccurrences(of: #" \([0-9]+\)$"#, with: "", options: .regularExpression) }
+    static func read(_ data: Data, name: String, port: UInt16, using allowed: Inventory) -> Record? {
+        var i = 0, pairs = [String:String]()
+        guard data.count <= 2048 else {return nil}
+        while i < data.count {
+            let n = Int(data[i])
+            i += 1
+            guard i+n <= data.count else {return nil}
+            let pair = String(decoding: data[i..<(i+n)], as: UTF8.self).split(separator:"=",maxSplits:1)
+            if pair.count == 2 {pairs[String(pair[0])] = String(pair[1])}
+            i += n
+        }
+        guard let id = pairs["id"], let category = Int(pairs["ci"] ?? ""),
+              let rev = Int(pairs["c#"] ?? ""), (1...65535).contains(rev),
+              allowed.allows(id, port, category) else {return nil}
+        return Record(id:id.uppercased(),name:name,port:port,revision:rev,txt:data)
+    }
+    func newer(than other: Record) -> Bool {
+        if revision != other.revision {return (revision - other.revision + 65535) % 65535 < 32768}
+        return name.compare(other.name, options:.numeric) == .orderedDescending
+    }
+}
+
+struct Profile: Codable, Equatable {
+    let name: String
+    let service: Data
+    static func address(_ input: String) -> Data? {
+        let s = input.filter { !":- ".contains($0) }
+        guard s.count == 12, s.allSatisfy({$0.isHexDigit}) else {return nil}
+        let bytes = stride(from:0,to:12,by:2).compactMap { UInt8(s.dropFirst($0).prefix(2),radix:16) }
+        return bytes.count == 6 ? Data(bytes) : nil
+    }
+    static func matches(_ service: Data, _ mac: Data) -> Bool {
+        guard mac.count == 6, service.count == 16 else {return false}
+        let part = mac.prefix(4)
+        return service.range(of:part) != nil || service.range(of:Data(part.reversed())) != nil
+    }
+    func valid(_ mac: Data) -> Bool {name.utf8.count == 2 && Self.matches(service,mac)}
+}
+
+func wakeRequest(_ input: String, session: String, now: Int64) -> String? {
+    let parts = input.split(separator:" ")
+    guard parts.count == 4, parts[0] == session, parts[3] == "wake",
+          parts[1].count == 36, UUID(uuidString:String(parts[1])) != nil,
+          parts[2].count == 13, let stamp = Int64(parts[2]),
+          (-1000...3500).contains(now-stamp) else {return nil}
+    return String(parts[1])
+}

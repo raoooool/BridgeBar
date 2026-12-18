@@ -1,0 +1,13 @@
+.DS_Store
+.build/
+*.app/
+*.zip
+*.dmg
+*.local
+*.local.*
+*.log
+*.json
+target
+*.key
+*.pem
+.env*
