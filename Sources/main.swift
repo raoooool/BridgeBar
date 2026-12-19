@@ -28,17 +28,33 @@ final class Delegate:NSObject,NSApplicationDelegate {
     @objc func toggle() {
         guard let button = item.button else {return}
         if popover.isShown {popover.performClose(nil);return}
+        guard let view = popover.contentViewController?.view else {return}
+        // The service list may have grown while hidden. Anchor using its current height.
+        view.layoutSubtreeIfNeeded()
+        popover.contentSize = view.fittingSize
+        NSApp.activate(ignoringOtherApps:true)
         popover.show(relativeTo:button.bounds,of:button,preferredEdge:.minY)
+        view.window?.makeKeyAndOrderFront(nil)
     }
     func configure() {
+        let menuScreen = popover.isShown ? popover.contentViewController?.view.window?.screen : nil
+        let screen = menuScreen ?? NSScreen.main
         popover.performClose(nil)
         NSApp.activate(ignoringOtherApps:true)
         if let w = settingsWindow,w.isVisible {w.makeKeyAndOrderFront(nil);return}
         let w = NSWindow(contentRect:.zero,styleMask:[.titled,.closable],backing:.buffered,defer:false)
         w.isReleasedWhenClosed = false
         w.title = "BridgeBar"
-        w.contentViewController = NSHostingController(rootView:SettingsView(model:model,edit:Editor(model.settings)){[weak w] in w?.close()})
-        w.center()
+        let host = NSHostingController(rootView:SettingsView(model:model,edit:Editor(model.settings)){[weak w] in w?.close()})
+        w.contentViewController = host
+        // Measure SwiftUI before positioning the full window, including its title bar.
+        host.view.layoutSubtreeIfNeeded()
+        w.setContentSize(host.view.fittingSize)
+        if let area = screen?.visibleFrame {
+            w.setFrameOrigin(NSPoint(x:area.midX - w.frame.width / 2, y:area.midY - w.frame.height / 2))
+        } else {
+            w.center()
+        }
         w.makeKeyAndOrderFront(nil)
         settingsWindow = w
     }
