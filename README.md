@@ -1,3 +1,5 @@
+<img src="docs/BridgeBar.png" alt="" width="88" height="88">
+
 # BridgeBar
 
 一个 macOS 菜单栏应用，让运行在 OrbStack 里的 Homebridge 在家庭网络中发布 HomeKit 服务，并用 Mac 内置蓝牙唤醒已学习的小米电视。两个功能可单独使用。Swift、SwiftUI 和系统框架，无第三方运行时依赖。
@@ -10,6 +12,12 @@
 - 支持手动唤醒和 Homebridge 插件的本机开机请求，提供独立开关、状态显示和可选登录启动。
 
 应用不代理 HomeKit 控制流量，不打开 HTTP 端口，也不需要安装额外的系统服务。Homebridge 的 TCP 端口需已从局域网可达。请避免同时运行其他相同服务的转发器。
+
+## 安装与升级
+
+从 [GitHub Releases](https://github.com/raoooool/BridgeBar/releases/latest) 下载 Apple Silicon 版 ZIP。升级前先退出旧版，解压后将 BridgeBar 放入「应用程序」并打开。原有配置和电视唤醒参数会保留。发布包使用本地临时签名，未经 Apple 公证。升级后 macOS 可能再次请求目录、本地网络或蓝牙权限。
+
+菜单栏双拱桥上方的实心点表示已启用的服务均已就绪。空心圈表示服务已暂停或尚未就绪，点开面板即可查看各项状态。
 
 ## 构建
 

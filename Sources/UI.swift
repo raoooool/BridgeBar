@@ -4,6 +4,19 @@ import AppKit
 private let teal = Color(red:0.035,green:0.58,blue:0.50)
 private let blue = Color(red:0.20,green:0.44,blue:0.89)
 
+private struct Wordmark: View {
+    var body: some View {
+        if let mark = NSImage(named: "Wordmark") {
+            Image(nsImage: mark).renderingMode(.template).resizable()
+                .frame(width: 95, height: 20)
+                .foregroundStyle(.primary)
+                .accessibilityLabel("BridgeBar")
+        } else {
+            Text("BridgeBar").font(.headline)
+        }
+    }
+}
+
 struct Badge:View {
     let symbol:String
     let tint:Color
@@ -13,6 +26,10 @@ struct Badge:View {
     }
 }
 struct Panel:View {
+    // AppKit can retain the previous installation's icon for the whole session.
+    private static let icon = Bundle.main.url(forResource: "BridgeBar", withExtension: "icns")
+        .flatMap { NSImage(contentsOf: $0) } ?? NSApp.applicationIconImage ?? NSImage()
+
     @ObservedObject var model:Model
     var configure:()->Void
     func enabled(_ key:WritableKeyPath<Settings,Bool>)->Binding<Bool> {
@@ -21,9 +38,9 @@ struct Panel:View {
     var body:some View {
         VStack(alignment:.leading,spacing:12) {
             HStack(spacing:9) {
-                Image(nsImage:NSApp.applicationIconImage).resizable().frame(width:36,height:36)
+                Image(nsImage:Self.icon).resizable().frame(width:36,height:36)
                 VStack(alignment:.leading,spacing:2) {
-                    Text("BridgeBar").font(.system(size:17,weight:.bold,design:.rounded))
+                    Wordmark()
                     Text(model.preview ? "正在检测" : (model.healthy ? "服务正常" : "查看服务状态")).font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -129,7 +146,10 @@ struct SettingsView:View {
     var dismiss:()->Void
     var body:some View {
         VStack(alignment:.leading,spacing:14) {
-            Label("BridgeBar 设置",systemImage:"slider.horizontal.3").font(.title2.bold())
+            HStack(spacing: 9) {
+                Wordmark()
+                Text("设置").font(.title2.bold())
+            }
             GroupBox {
                 VStack(alignment:.leading,spacing:8) {
                     Text("Homebridge 数据目录").font(.headline)

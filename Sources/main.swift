@@ -20,8 +20,11 @@ final class Delegate:NSObject,NSApplicationDelegate {
         if !model.settings.configured {configure()}
     }
     func updateIcon() {
-        let symbol = model.healthy ? "point.3.connected.trianglepath.dotted" : "antenna.radiowaves.left.and.right"
-        item.button?.image = NSImage(systemSymbolName:symbol,accessibilityDescription:"BridgeBar") ?? NSImage(systemSymbolName:"network",accessibilityDescription:"BridgeBar")
+        let name = model.healthy ? "BridgeTemplate" : "BridgeIdleTemplate"
+        let image = NSImage(named: name) ?? NSImage(systemSymbolName: "network", accessibilityDescription: "BridgeBar")
+        image?.isTemplate = true
+        image?.accessibilityDescription = model.healthy ? "BridgeBar，服务正常" : "BridgeBar，查看服务状态"
+        item.button?.image = image
         item.button?.toolTip = "BridgeBar · \(model.discovery) · \(model.channel)"
     }
     @objc func resume() {model.resume()}
