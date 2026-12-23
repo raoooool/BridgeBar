@@ -1,6 +1,30 @@
 import Foundation
 import Darwin
 
+// The dispatch source owns its descriptor until cancellation has completed.
+final class FileEvents {
+    private let source: DispatchSourceFileSystemObject
+    init?(descriptor: Int32, changed: @escaping (DispatchSource.FileSystemEvent) -> Void,
+          registered: (() -> Void)? = nil) {
+        guard descriptor >= 0 else {return nil}
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: descriptor,
+            eventMask: [.write, .rename, .delete, .revoke, .attrib], queue: .main)
+        self.source = source
+        source.setCancelHandler { close(descriptor) }
+        source.setEventHandler { [weak self] in
+            guard let self else {return}
+            changed(self.source.data)
+        }
+        if let registered {
+            source.setRegistrationHandler { [weak self] in
+                if self != nil {registered()}
+            }
+        }
+        source.resume()
+    }
+    deinit {source.cancel()}
+}
+
 struct Settings: Codable, Equatable {
     var storage = ""
     var source = "bridge100"
@@ -90,6 +114,40 @@ struct Inventory {
             $0.username.uppercased() == id.uppercased() && ($0.port == nil || $0.port == port) &&
             ($0.category ?? 2) == category
         }
+    }
+}
+
+// Reuse decoded configuration on routine network checks. Reopen the files
+// after an atomic replacement, and periodically recover from missed events.
+final class InventoryCache {
+    private var watches = [FileEvents]()
+    private var storage = ""
+    private var cached: Inventory?
+    private var expires = Date.distantPast
+
+    func invalidate() { expires = .distantPast }
+    func load(_ path: String) -> Inventory? {
+        if path == storage, Date() < expires {return cached}
+        watches.removeAll()
+        storage = path
+        cached = nil
+        guard !path.isEmpty else {return nil}
+        let root = URL(fileURLWithPath:path)
+        let files = [root.appendingPathComponent("config.json"),
+                     root.appendingPathComponent("accessories/externalAccessories")]
+        for file in files {
+            // Missing files can be created later. Watch the nearest parent.
+            for url in [file, file.deletingLastPathComponent(), root] {
+                if let watch = FileEvents(descriptor: open(url.path, O_EVTONLY | O_CLOEXEC),
+                                          changed: { [weak self] _ in self?.invalidate() }) {
+                    watches.append(watch)
+                    break
+                }
+            }
+        }
+        cached = try? Inventory(path)
+        expires = cached != nil && watches.count == files.count ? Date().addingTimeInterval(300) : .distantPast
+        return cached
     }
 }
 

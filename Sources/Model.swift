@@ -16,6 +16,7 @@ final class Model: ObservableObject {
     let radio = Bluetooth()
     let bonjour = Bonjour()
     let mailbox = Mailbox()
+    private let inventory = InventoryCache()
     private var index: Inventory?
     private var timer: DispatchSourceTimer?
     private var lastStatus: [String:String] = [:]
@@ -54,7 +55,7 @@ final class Model: ObservableObject {
                 preview = false
             }
         }
-        index = settings.storage.isEmpty ? nil : try? Inventory(settings.storage)
+        index = inventory.load(settings.storage)
         bonjour.preview = preview
         bonjour.update(settings,index)
         if settings.wake {radio.setup(settings.address)}
@@ -74,7 +75,8 @@ final class Model: ObservableObject {
         if !online {mailbox.stop()}
         if connected != online {connected = online}
         if channel != state {channel = state}
-        radioText = settings.wake ? radio.message : "已暂停"
+        let message = settings.wake ? radio.message : "已暂停"
+        if radioText != message {radioText = message}
         report()
     }
     func report() {
@@ -99,6 +101,7 @@ final class Model: ObservableObject {
         settings = new
         if !new.wake || new.address != old.address {radio.stop();mailbox.stop()}
         note = ""
+        inventory.invalidate()
         tick()
         return true
     }
@@ -111,7 +114,7 @@ final class Model: ObservableObject {
         login = SMAppService.mainApp.status == .enabled
         report()
     }
-    func resume() {bonjour.stop();tick()}
+    func resume() {inventory.invalidate();bonjour.stop();tick()}
     func close() {
         shuttingDown = true
         timer?.cancel()

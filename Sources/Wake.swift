@@ -9,7 +9,7 @@ final class Mailbox {
     private var lock: Int32 = -1
     private var session = ""
     private var last = ""
-    private var timer: DispatchSourceTimer?
+    private var watcher: FileEvents?
     private(set) var path = ""
     var invoke: ((@escaping (Bool) -> Void) -> Void)?
     var openForRequests: Bool { !session.isEmpty }
@@ -23,14 +23,18 @@ final class Mailbox {
         lock = openat(fd,"lock",O_WRONLY|O_CREAT|O_NOFOLLOW|O_CLOEXEC,0o600)
         guard lock >= 0,flock(lock,LOCK_EX|LOCK_NB)==0 else {stop();return false}
         let next = UUID().uuidString.lowercased().replacingOccurrences(of:"-",with:"")
-        guard send("ready",next) else {stop();return false}
+        // The plugin atomically renames a new file to "request" each time.
+        // Watch the directory, and catch writes made before registration finished.
+        watcher = FileEvents(descriptor: fcntl(fd, F_DUPFD_CLOEXEC, 0), changed: { [weak self] flags in
+            guard let self, self.session == next else {return}
+            if !flags.isDisjoint(with: [.delete, .rename, .revoke]) {self.stop();return}
+            self.readRequest()
+        }, registered: { [weak self] in
+            if self?.session == next {self?.readRequest()}
+        })
+        guard watcher != nil, send("ready",next) else {stop();return false}
         path = url.path
         session = next
-        let t = DispatchSource.makeTimerSource(queue:.main)
-        t.schedule(deadline:.now(),repeating:.milliseconds(360),leeway:.milliseconds(90))
-        t.setEventHandler { [weak self] in self?.readRequest() }
-        t.resume()
-        timer = t
         return true
     }
     @discardableResult private func send(_ name:String,_ text:String) -> Bool {
@@ -66,8 +70,7 @@ final class Mailbox {
         }
     }
     func stop() {
-        timer?.cancel()
-        timer = nil
+        watcher = nil
         if !session.isEmpty {unlinkat(fd,"ready",0)}
         if lock >= 0 {close(lock)}
         if fd >= 0 {close(fd)}
