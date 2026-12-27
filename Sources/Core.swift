@@ -33,7 +33,18 @@ struct Settings: Codable, Equatable {
     var forwarding = true
     var wake = false
     var address = ""
-    var configured: Bool { !storage.isEmpty && !lan.isEmpty && !network.isEmpty && lan != source }
+    // Optional fields keep 0.1.x settings decodable without rewriting them.
+    var homeAssistant: [HAPService]?
+    var assistantWake: Bool?
+    var selected: [HAPService] { homeAssistant ?? [] }
+    var usesAssistantWake: Bool { assistantWake == true }
+    var networkConfigured: Bool { !source.isEmpty && !lan.isEmpty && !network.isEmpty && lan != source }
+    var configured: Bool { networkConfigured && (!storage.isEmpty || !selected.isEmpty) }
+    var providers: String {
+        if storage.isEmpty {return selected.isEmpty ? "未选择服务" : "Home Assistant"}
+        return selected.isEmpty ? "Homebridge" : "Homebridge + Home Assistant"
+    }
+    static let assistantMailbox = base.appendingPathComponent("ha-wake",isDirectory:true)
     static let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("BridgeBar")
     static let file = base.appendingPathComponent("settings.json")
     static let profile = base.appendingPathComponent("television.json")
@@ -73,9 +84,26 @@ struct Link: Hashable {
     }
 }
 
+// A Home Assistant entry is selected explicitly on the virtual network.
+// No API credentials, private pairing keys or .storage files are needed.
+struct HAPService: Codable, Equatable, Identifiable {
+    let id: String
+    let name: String
+    let port: UInt16
+    let category: Int
+
+    var valid: Bool {
+        id.range(of: #"^(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$"#,options:.regularExpression) != nil
+        && port >= 1024 && (1...255).contains(category) && !name.isEmpty && name.utf8.count <= 63
+    }
+    func matches(_ other:HAPService) -> Bool {
+        id.uppercased() == other.id.uppercased() && port == other.port && category == other.category
+    }
+}
+
 // Decode only the Homebridge identifiers, ports and the TV plugin's fixed id.
 struct Inventory {
-    struct Accessory: Decodable {
+    struct Accessory: Decodable, Equatable {
         let username: String
         let port: UInt16?
         let category: Int?
@@ -97,7 +125,27 @@ struct Inventory {
     struct Config: Decodable { let bridge: Accessory; let platforms: [Platform]? }
     let devices: [Accessory]
     let wakeID: String?
+    let assistantIDs: Set<String>
+    let missingHomebridge: Bool
+    var expected: Int {Set(devices.map { $0.username.uppercased() }).count}
+
+    init(homebridge: Inventory?, selected: [HAPService], missingHomebridge: Bool = false) {
+        var combined = homebridge?.devices ?? []
+        let existing = Set(combined.map { $0.username.uppercased() })
+        var seen = Set<String>()
+        for service in selected where service.valid {
+            let id = service.id.uppercased()
+            guard !existing.contains(id), seen.insert(id).inserted else {continue}
+            combined.append(Accessory(username:id,port:service.port,category:service.category))
+        }
+        assistantIDs = seen
+        devices = combined
+        wakeID = homebridge?.wakeID
+        self.missingHomebridge = missingHomebridge
+    }
     init(_ path: String) throws {
+        assistantIDs = []
+        missingHomebridge = false
         let directory = URL(fileURLWithPath: path)
         let decoder = JSONDecoder()
         let config = try decoder.decode(Config.self, from: Data(contentsOf: directory.appendingPathComponent("config.json")))
@@ -126,6 +174,12 @@ final class InventoryCache {
     private var expires = Date.distantPast
 
     func invalidate() { expires = .distantPast }
+    func combined(_ settings: Settings) -> Inventory? {
+        let hb = load(settings.storage)
+        let combined = Inventory(homebridge:hb,selected:settings.selected,
+                                 missingHomebridge:!settings.storage.isEmpty && hb == nil)
+        return combined.devices.isEmpty ? nil : combined
+    }
     func load(_ path: String) -> Inventory? {
         if path == storage, Date() < expires {return cached}
         watches.removeAll()
@@ -155,10 +209,17 @@ struct Record: Equatable {
     let id: String
     let name: String
     let port: UInt16
+    let category: Int
+    var service: HAPService { HAPService(id:id,name:stableName,port:port,category:category) }
     let revision: Int
     let txt: Data
     var stableName: String { name.replacingOccurrences(of: #" \([0-9]+\)$"#, with: "", options: .regularExpression) }
     static func read(_ data: Data, name: String, port: UInt16, using allowed: Inventory) -> Record? {
+        guard let value = parse(data,name:name,port:port),
+              allowed.allows(value.id,port,value.category) else {return nil}
+        return value
+    }
+    static func parse(_ data: Data, name: String, port: UInt16) -> Record? {
         var i = 0, pairs = [String:String]()
         guard data.count <= 2048 else {return nil}
         while i < data.count {
@@ -166,13 +227,17 @@ struct Record: Equatable {
             i += 1
             guard i+n <= data.count else {return nil}
             let pair = String(decoding: data[i..<(i+n)], as: UTF8.self).split(separator:"=",maxSplits:1)
-            if pair.count == 2 {pairs[String(pair[0])] = String(pair[1])}
+            if pair.count == 2 {
+                let key = pair[0].lowercased()
+                guard pairs[key] == nil else {return nil}
+                pairs[key] = String(pair[1])
+            }
             i += n
         }
         guard let id = pairs["id"], let category = Int(pairs["ci"] ?? ""),
               let rev = Int(pairs["c#"] ?? ""), (1...65535).contains(rev),
-              allowed.allows(id, port, category) else {return nil}
-        return Record(id:id.uppercased(),name:name,port:port,revision:rev,txt:data)
+              HAPService(id:id,name:name,port:port,category:category).valid else {return nil}
+        return Record(id:id.uppercased(),name:name,port:port,category:category,revision:rev,txt:data)
     }
     func newer(than other: Record) -> Bool {
         if revision != other.revision {return (revision - other.revision + 65535) % 65535 < 32768}

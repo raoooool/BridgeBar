@@ -9,6 +9,11 @@ private func owner(_ context: UnsafeMutableRawPointer?) -> Bonjour {
 final class Bonjour {
     var report: ([Record], Int, String) -> Void = {_,_,_ in}
     var preview = false
+    // The settings browser cannot publish, even if preview is switched off.
+    private let discoveryOnly: Bool
+    init(discoveryOnly:Bool = false) {self.discoveryOnly = discoveryOnly}
+    private var publishing:Bool { !discoveryOnly && !preview }
+    deinit {stop()}
     private var source: UInt32 = 0
     private var lan: UInt32 = 0
     private var browser: DNSServiceRef?
@@ -18,6 +23,7 @@ final class Bonjour {
     private var sent: [String:Record] = [:]
     private var confirmed = Set<String>()
     private var inventory: Inventory?
+    private let ports = PortMonitor()
     private var issue = ""
     private var context: UnsafeMutableRawPointer { Unmanaged.passUnretained(self).toOpaque() }
     private var refresh: DispatchWorkItem?
@@ -27,6 +33,7 @@ final class Bonjour {
 
     func stop() {
         active = false
+        ports.update([]) {}
         refresh?.cancel()
         if let ref = browser {DNSServiceRefDeallocate(ref)}
         browser = nil
@@ -41,15 +48,16 @@ final class Bonjour {
         issue = ""
     }
     func update(_ config: Settings, _ inventory: Inventory?) {
-        guard config.forwarding, config.configured, let inventory,
+        guard (discoveryOnly || (config.forwarding && config.configured)), let inventory,
               Link.all().contains(Link(name:config.lan,network:config.network)) else {
             stop()
-            let reason = !config.forwarding ? "已暂停" : (inventory == nil ? "检查 Homebridge 目录" : "等待所选家庭网络")
+            let reason = !config.forwarding ? "已暂停" : (inventory == nil ? (config.storage.isEmpty ? "请选择服务" : "检查 Homebridge 目录") : "等待所选家庭网络")
             report([],0,reason)
             return
         }
         let from = if_nametoindex(config.source), to = if_nametoindex(config.lan)
         guard from > 0, to > 0, from != to else {stop();report([],0,"等待虚拟网卡");return}
+        if self.inventory?.devices != inventory.devices {stop()}
         self.inventory = inventory
         if active && source == from && lan == to && Date() < rebuild {
             sync()
@@ -98,7 +106,9 @@ final class Bonjour {
                 return
             }
             let data = Data(bytes:bytes,count:Int(size))
-            model.records[n] = Record.read(data,name:n,port:UInt16(bigEndian:port),using:inventory)
+            let number = UInt16(bigEndian:port)
+            model.records[n] = model.discoveryOnly ? Record.parse(data,name:n,port:number)
+                : Record.read(data,name:n,port:number,using:inventory)
             model.schedule()
         },context)
         guard error == 0,let ref else {failed(error);return}
@@ -121,13 +131,18 @@ final class Bonjour {
         guard active, let inventory else {return}
         var best = [String:Record]()
         for item in records.values {
-            guard Record.read(item.txt,name:item.name,port:item.port,using:inventory) != nil else {continue}
+            guard discoveryOnly || inventory.allows(item.id,item.port,item.category) else {continue}
             if let existing = best[item.id], !item.newer(than:existing) {continue}
             best[item.id] = item
         }
-        for id in Array(published.keys) where best[id] == nil || preview {remove(id)}
+        let expected = Set(best.values.filter {inventory.assistantIDs.contains($0.id)}.map(\.port))
+        ports.update(expected) { [weak self] in self?.sync() }
+        if !discoveryOnly {
+            best = best.filter { !inventory.assistantIDs.contains($0.key) || ports.reachable.contains($0.value.port) }
+        }
+        for id in Array(published.keys) where best[id] == nil || !publishing {remove(id)}
         let rows = best.values.sorted { $0.stableName < $1.stableName }
-        if !preview {
+        if publishing {
             for item in rows {
                 let id = item.id
                 if let previous = sent[id],let ref = published[id] {
@@ -156,7 +171,16 @@ final class Bonjour {
                 if DNSServiceSetDispatchQueue(ref,.main) != 0 {failed(-1)}
             }
         }
-        let message = preview ? "仅检测，未发布" : (!issue.isEmpty ? issue : (rows.isEmpty ? "等待 Homebridge" : (confirmed.count == rows.count ? "转发中" : "正在发布")))
+        let message:String
+        if !issue.isEmpty {message = issue}
+        else if discoveryOnly {message = rows.isEmpty ? "未发现配件，请检查来源网卡" : "仅勾选可信的 Home Assistant 服务"}
+        else if preview {message = "仅检测，未发布"}
+        else if inventory.missingHomebridge {message = "请检查 Homebridge 目录"}
+        else if !expected.isSubset(of:ports.reachable) {message = "等待 Home Assistant 端口"}
+        else if rows.isEmpty {message = "等待 HomeKit 服务"}
+        else if confirmed.count < rows.count {message = "正在发布"}
+        else if rows.count < inventory.expected {message = "部分配件离线"}
+        else {message = "转发中"}
         report(rows,confirmed.count,message)
     }
 }

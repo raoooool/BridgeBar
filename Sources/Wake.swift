@@ -14,7 +14,10 @@ final class Mailbox {
     var invoke: ((@escaping (Bool) -> Void) -> Void)?
     var openForRequests: Bool { !session.isEmpty }
     func start(_ storage: String, id: String) -> Bool {
-        let url = URL(fileURLWithPath:storage).appendingPathComponent(".mitv-wake-" + id)
+        guard !storage.isEmpty, id.range(of:"^[a-zA-Z0-9_-]{1,40}$",options:.regularExpression) != nil else {return false}
+        return start(directory:URL(fileURLWithPath:storage).appendingPathComponent(".mitv-wake-" + id))
+    }
+    func start(directory url:URL) -> Bool {
         if path == url.path && openForRequests {return true}
         stop()
         _ = mkdir(url.path,0o700)

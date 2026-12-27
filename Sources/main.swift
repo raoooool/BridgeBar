@@ -58,6 +58,11 @@ final class Delegate:NSObject,NSApplicationDelegate,NSWindowDelegate {
         pendingDismissal = fallback
         DispatchQueue.main.asyncAfter(deadline:.now() + .milliseconds(200), execute:fallback)
     }
+    func windowWillClose(_ notification: Notification) {
+        if notification.object as? NSWindow === settingsWindow {
+            settingsWindow = nil
+        }
+    }
     func windowDidBecomeKey(_ notification:Notification) {
         if notification.object as? NSWindow === settingsWindow {dismissPanel()}
     }

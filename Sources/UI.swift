@@ -48,13 +48,13 @@ struct Panel:View {
                 Button(action:configure) {Image(systemName:"gearshape")}.help("设置")
             }.buttonStyle(.borderless)
             if !model.settings.configured {
-                Button("选择 Homebridge 目录和家庭网络", action:configure).buttonStyle(.borderedProminent)
+                Button("选择服务和家庭网络", action:configure).buttonStyle(.borderedProminent)
             }
             VStack(alignment:.leading,spacing:11) {
                 HStack(spacing:10) {
                     Badge(symbol:"antenna.radiowaves.left.and.right",tint:teal)
                     VStack(alignment:.leading,spacing:3) {
-                        Text("HomeKit 广播").font(.headline)
+                        Text(model.settings.providers).font(.headline).lineLimit(1).minimumScaleFactor(0.8)
                         Text(model.discovery).font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
@@ -67,7 +67,7 @@ struct Panel:View {
                         Image(systemName:"arrow.right").font(.caption2)
                         Text(model.settings.lan)
                         Spacer()
-                        Text("已发布 \(model.sent) / \(model.rows.count)")
+                        Text("已发布 \(model.sent) / \(model.expected)")
                     }.font(.system(size:11,weight:.medium,design:.monospaced)).foregroundStyle(.secondary)
                     if !model.rows.isEmpty {
                         Divider()
@@ -138,7 +138,33 @@ final class Editor:ObservableObject {
     @Published var draft:Settings
     @Published var issue = ""
     @Published var links = Link.all()
-    init(_ settings:Settings) { draft = settings }
+    @Published var available = [HAPService]()
+    @Published var hint = ""
+    private let browser = Bonjour(discoveryOnly:true)
+    init(_ settings:Settings) {
+        draft = settings
+        browser.report = { [weak self] rows,_,text in
+            self?.available = rows.map(\.service)
+            self?.hint = text
+        }
+    }
+    var candidates:[HAPService] {
+        available + draft.selected.filter { saved in !available.contains { $0.id == saved.id } }
+    }
+    func scan() {
+        browser.stop()
+        available = []
+        guard draft.networkConfigured else {hint = "请先选择两张不同的网卡";return}
+        browser.update(draft,Inventory(homebridge:nil,selected:[]))
+    }
+    func stop() {browser.stop()}
+    func selection(_ item:HAPService) -> Binding<Bool> {
+        Binding(get:{self.draft.selected.contains { $0.matches(item) }},set:{enabled in
+            var kept = self.draft.selected.filter { $0.id != item.id }
+            if enabled {kept.append(item)}
+            self.draft.homeAssistant = kept
+        })
+    }
 }
 struct SettingsView:View {
     @ObservedObject var model:Model
@@ -152,11 +178,14 @@ struct SettingsView:View {
             }
             GroupBox {
                 VStack(alignment:.leading,spacing:8) {
-                    Text("Homebridge 数据目录").font(.headline)
+                    Text("Homebridge 数据目录（可选）").font(.headline)
                     HStack {
                         Text(edit.draft.storage.isEmpty ? "请选择包含 config.json 的目录" : edit.draft.storage)
                             .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary).help(edit.draft.storage)
                         Spacer()
+                        if !edit.draft.storage.isEmpty {
+                            Button("移除"){edit.draft.storage=""}.help("仅取消使用该目录，保留原文件")
+                        }
                         Button("选择…") {
                             let dialog = NSOpenPanel()
                             dialog.canChooseDirectories = true
@@ -186,20 +215,66 @@ struct SettingsView:View {
                     TextField("可选，填入后才能学习唤醒",text:$edit.draft.address)
                 }
             }
-            Text("仅在指定网卡和网段转发。学习时，请让电视待机，再将手机靠近 Mac，用米家开机。学习成功后才会替换原参数。")
+            GroupBox {
+                VStack(alignment:.leading,spacing:8) {
+                    HStack {
+                        Text("Home Assistant").font(.headline)
+                        Spacer()
+                        Button("重新发现"){edit.scan()}
+                    }
+                    Text(edit.hint).font(.caption).foregroundStyle(.secondary)
+                    ScrollView {
+                        VStack(alignment:.leading,spacing:6) {
+                            ForEach(edit.candidates) { item in
+                                let online = edit.available.contains { $0.matches(item) }
+                                let previous = edit.draft.selected.first { $0.id == item.id }
+                                Toggle(isOn:edit.selection(item)) {
+                                    HStack {
+                                        Text(item.name).lineLimit(1).truncationMode(.middle)
+                                        Spacer()
+                                        if !online {Text("离线")}
+                                        else if let previous,!previous.matches(item) {Text("端口或类型已变").foregroundStyle(.orange)}
+                                        Text(String(item.port)).monospacedDigit()
+                                    }
+                                }.help("HomeKit ID " + item.id + " · " + String(item.category))
+                            }
+                        }.frame(maxWidth:.infinity,alignment:.leading)
+                    }.frame(height:88)
+                    Divider()
+                    Toggle("启用 Home Assistant 电视唤醒通道",isOn:Binding(
+                        get:{edit.draft.usesAssistantWake},set:{edit.draft.assistantWake=$0}))
+                    if edit.draft.usesAssistantWake {
+                        Text(Settings.assistantMailbox.path).font(.caption).textSelection(.enabled)
+                            .lineLimit(2).foregroundStyle(.secondary)
+                    }
+                }.padding(7)
+            }
+            Text("仅转发所选网段内已授权的服务。列表中可能包含其他平台的配件。电视唤醒需在主面板开启，学习时请先让电视待机。")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             if !edit.issue.isEmpty {Text(edit.issue).foregroundStyle(.red)}
             HStack {
-                Button("刷新网卡"){edit.links=Link.all()}
+                Button("刷新网卡"){edit.links=Link.all();edit.scan()}
                 Spacer()
                 Button("取消",action:dismiss).keyboardShortcut(.cancelAction)
                 Button("保存") {
-                    guard edit.draft.configured,(try? Inventory(edit.draft.storage)) != nil else {edit.issue="请核对数据目录和两张不同的网卡";return}
+                    guard edit.draft.configured else {edit.issue="请选择 HomeKit 服务或 Homebridge 目录，并核对网卡";return}
+                    if !edit.draft.storage.isEmpty {
+                        guard let hb = try? Inventory(edit.draft.storage) else {edit.issue="Homebridge 目录不可读，若已迁移请点移除";return}
+                        let ids = Set(hb.devices.map { $0.username.uppercased() })
+                        guard !edit.draft.selected.contains(where:{ids.contains($0.id)}) else {
+                            edit.issue="Homebridge 配件已从目录加载，请取消重复勾选";return
+                        }
+                    }
                     guard edit.draft.address.isEmpty || Profile.address(edit.draft.address) != nil else {edit.issue="请填写有效的电视 MAC 地址";return}
                     if edit.draft.address.isEmpty {edit.draft.wake=false}
                     if model.apply(edit.draft) {dismiss()} else {edit.issue=model.note}
                 }.keyboardShortcut(.defaultAction)
             }
-        }.padding(22).frame(width:455)
+        }.padding(20).frame(width:500)
+        .onAppear {edit.scan()}
+        .onChange(of:edit.draft.source){_ in edit.scan()}
+        .onChange(of:edit.draft.lan){_ in edit.scan()}
+        .onChange(of:edit.draft.network){_ in edit.scan()}
+        .onDisappear {edit.stop()}
     }
 }

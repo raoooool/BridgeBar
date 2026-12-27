@@ -16,6 +16,8 @@ final class Model: ObservableObject {
     let radio = Bluetooth()
     let bonjour = Bonjour()
     let mailbox = Mailbox()
+    let haMailbox = Mailbox()
+    var expected:Int {index?.expected ?? 0}
     private let inventory = InventoryCache()
     private var index: Inventory?
     private var timer: DispatchSourceTimer?
@@ -24,8 +26,8 @@ final class Model: ObservableObject {
     var changed: () -> Void = {}
     var healthy: Bool {
         !preview && (settings.forwarding || settings.wake) &&
-        (!settings.forwarding || (sent > 0 && sent == index?.devices.count)) &&
-        (!settings.wake || (radio.ready && connected))
+        (!settings.forwarding || (sent > 0 && sent == expected && index?.missingHomebridge == false && discovery == "转发中")) &&
+        (!settings.wake || (radio.ready && (connected || (index?.wakeID == nil && !settings.usesAssistantWake))))
     }
     func start() {
         bonjour.report = { [weak self] items,count,text in
@@ -40,6 +42,7 @@ final class Model: ObservableObject {
             guard let self, self.settings.wake,!self.preview else {callback(false);return}
             self.radio.wake(callback)
         }
+        haMailbox.invoke = mailbox.invoke
         tick()
         let timer = DispatchSource.makeTimerSource(queue:.main)
         timer.schedule(deadline:.now()+2,repeating:.seconds(5),leeway:.milliseconds(200))
@@ -55,7 +58,7 @@ final class Model: ObservableObject {
                 preview = false
             }
         }
-        index = inventory.load(settings.storage)
+        index = inventory.combined(settings)
         bonjour.preview = preview
         bonjour.update(settings,index)
         if settings.wake {radio.setup(settings.address)}
@@ -68,11 +71,19 @@ final class Model: ObservableObject {
         if !settings.wake {state = "已暂停"}
         else if preview {state = "仅检测，未接管"}
         else if !radio.ready {state = "等待蓝牙或学习"}
-        else if let id = index?.wakeID {
-            online = mailbox.start(settings.storage,id:id)
-            state = online ? "已连接 Homebridge" : "目录不可写或助手已在运行"
-        } else {state = "检查插件中的 Mac 唤醒设置"}
-        if !online {mailbox.stop()}
+        else {
+            let wantsHB = index?.wakeID != nil
+            let wantsHA = settings.usesAssistantWake
+            if !wantsHB {mailbox.stop()}
+            if !wantsHA {haMailbox.stop()}
+            let hb = index?.wakeID.map {mailbox.start(settings.storage,id:$0)} ?? false
+            let ha = wantsHA && haMailbox.start(directory:Settings.assistantMailbox)
+            online = (hb || ha) && hb == wantsHB && ha == wantsHA
+            if online {state = hb && ha ? "Homebridge + Home Assistant" : (ha ? "Home Assistant 通道就绪" : "Homebridge 通道就绪")}
+            else if !wantsHB && !wantsHA {state = "仅手动唤醒"}
+            else {state = "检查目录权限和重复运行的助手"}
+        }
+        if !settings.wake || preview || !radio.ready {mailbox.stop();haMailbox.stop()}
         if connected != online {connected = online}
         if channel != state {channel = state}
         let message = settings.wake ? radio.message : "已暂停"
@@ -80,7 +91,8 @@ final class Model: ObservableObject {
         report()
     }
     func report() {
-        var status = ["discovered":String(rows.count),"published":String(sent),"bonjour":discovery,
+        var status = ["version":Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "",
+                      "providers":settings.providers,"expected":String(expected),"discovered":String(rows.count),"published":String(sent),"bonjour":discovery,
                       "preview":String(preview),"bluetooth":radioText,"ready":String(radio.ready),
                       "profile":String(radio.hasProfile),"channel":channel,"connected":String(connected),
                       "login":String(login),"healthy":String(healthy)]
@@ -95,11 +107,11 @@ final class Model: ObservableObject {
         do {try Settings.save(new,at:Settings.file)}
         catch {note = "无法保存设置";return false}
         let old = settings
-        if old.storage != new.storage || old.lan != new.lan || old.source != new.source || old.network != new.network {
+        if old.selected != new.selected || old.storage != new.storage || old.lan != new.lan || old.source != new.source || old.network != new.network {
             bonjour.stop()
         }
         settings = new
-        if !new.wake || new.address != old.address {radio.stop();mailbox.stop()}
+        if !new.wake || new.address != old.address {radio.stop();mailbox.stop();haMailbox.stop()}
         note = ""
         inventory.invalidate()
         tick()
@@ -119,6 +131,7 @@ final class Model: ObservableObject {
         shuttingDown = true
         timer?.cancel()
         mailbox.stop()
+        haMailbox.stop()
         radio.stop()
         bonjour.stop()
         try? Settings.save(["state":"stopped"],at:Settings.status)
